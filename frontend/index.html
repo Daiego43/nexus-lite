@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Nexus Lite · Warehouse fleet</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <main>
+    <header class="header">
+      <div>
+        <p class="brand">Nexus Lite</p>
+        <h1>Warehouse fleet</h1>
+      </div>
+      <div class="connection">
+        <span id="connection" role="status">Connecting…</span>
+        <span id="clock" aria-label="Simulation time"></span>
+      </div>
+    </header>
+
+    <div class="fleet">
+      <section class="panel floor-plan" aria-labelledby="map-title">
+        <div class="panel-header">
+          <h2 id="map-title">Map</h2>
+          <span id="dimensions"></span>
+        </div>
+        <svg id="map" role="img" aria-label="Warehouse grid with stations and robots"></svg>
+        <ul class="legend" aria-label="Station legend">
+          <li><span class="station-swatch pickup"></span>Pickup</li>
+          <li><span class="station-swatch dropoff"></span>Drop-off</li>
+          <li><span class="station-swatch charger"></span>Charging</li>
+        </ul>
+      </section>
+
+      <section class="panel" aria-labelledby="robots-title">
+        <div class="panel-header"><h2 id="robots-title">Robots</h2></div>
+        <ul class="robots" id="robots"></ul>
+      </section>
+    </div>
+
+    <section class="panel missions" aria-labelledby="missions-title">
+      <div class="panel-header"><h2 id="missions-title">Missions</h2></div>
+      <form id="new-mission">
+        <label>Origin <select name="origin" required></select></label>
+        <label>Destination <select name="destination" required></select></label>
+        <label>Priority
+          <select name="priority">
+            <option value="1">1 · Low</option>
+            <option value="2" selected>2 · Medium</option>
+            <option value="3">3 · High</option>
+          </select>
+        </label>
+        <button id="create" disabled>Create mission</button>
+      </form>
+      <p id="notice" role="status" hidden></p>
+      <p id="no-missions">No missions yet.</p>
+      <div class="table" id="mission-table" hidden>
+        <table>
+          <thead><tr><th>Route</th><th>Priority</th><th>Status</th><th>Robot</th><th>Action</th></tr></thead>
+          <tbody id="missions"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+</body>
+</html>
