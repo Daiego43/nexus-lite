@@ -88,6 +88,7 @@ button:disabled { opacity: .5; cursor: default; }
 table { border-collapse: collapse; width: 100%; text-align: left; font-size: .9rem; }
 th, td { padding: 10px 18px; border-top: 1px solid var(--border); }
 th { color: var(--muted); font-size: .8rem; }
+.mission-id { font-family: ui-monospace, monospace; white-space: nowrap; }
 
 @media (max-width: 760px) {
   main { padding: 24px 12px 36px; }

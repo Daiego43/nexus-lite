@@ -122,6 +122,7 @@ function renderMissions(missions) {
   byId("mission-table").hidden = missions.length === 0;
   byId("missions").replaceChildren(...missions.slice().reverse().map((mission) => {
     const row = element("tr");
+    row.append(element("td", mission.id, "mission-id"));
     const values = [
       `${mission.origin} → ${mission.destination}`, mission.priority, missionStatuses[mission.status], mission.robot_id ?? "—",
     ];
@@ -141,7 +142,12 @@ function renderMissions(missions) {
 async function request(url, options = {}) {
   const response = await fetch(url, { signal: AbortSignal.timeout(3000), ...options });
   const data = await response.json();
-  if (!response.ok) throw new Error(data.error || "The request failed");
+  if (!response.ok) {
+    const detail = Array.isArray(data.detail)
+      ? data.detail.map(({ loc, msg }) => `${loc.at(-1)}: ${msg}`).join(". ")
+      : data.detail;
+    throw new Error(detail || "The request failed");
+  }
   return data;
 }
 
