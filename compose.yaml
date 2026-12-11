@@ -1,0 +1,59 @@
+services:
+  backend:
+    build: .
+    ports:
+      - "127.0.0.1:${NEXUS_PORT:-8000}:8000"
+    environment:
+      NEXUS_MONGO_URI: mongodb://mongodb:27017
+      NEXUS_MONGO_DATABASE: nexus
+      NEXUS_INFLUX_URL: http://influxdb:8086
+      NEXUS_INFLUX_ORG: nexus
+      NEXUS_INFLUX_BUCKET: robot-telemetry
+      NEXUS_INFLUX_TOKEN: nexus-local-token
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      influxdb:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/api/robots', timeout=2).close()"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+  mongodb:
+    image: mongo:8.0
+    ports:
+      - "127.0.0.1:27017:27017"
+    volumes:
+      - mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+  influxdb:
+    image: influxdb:2.7
+    ports:
+      - "127.0.0.1:8086:8086"
+    environment:
+      DOCKER_INFLUXDB_INIT_MODE: setup
+      DOCKER_INFLUXDB_INIT_USERNAME: nexus
+      DOCKER_INFLUXDB_INIT_PASSWORD: nexus-local-password
+      DOCKER_INFLUXDB_INIT_ORG: nexus
+      DOCKER_INFLUXDB_INIT_BUCKET: robot-telemetry
+      DOCKER_INFLUXDB_INIT_ADMIN_TOKEN: nexus-local-token
+    volumes:
+      - influx_data:/var/lib/influxdb2
+    tmpfs:
+      - /etc/influxdb2
+    healthcheck:
+      test: ["CMD", "influx", "ping"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+volumes:
+  mongo_data:
+    name: mongo_data
+  influx_data:
+    name: influx_data

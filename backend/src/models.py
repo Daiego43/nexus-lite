@@ -4,6 +4,14 @@ from enum import Enum
 from uuid import uuid4
 
 
+MOVE_BATTERY_COST = 0.5
+
+
+def mission_time() -> datetime:
+    now = datetime.now(timezone.utc)
+    return now.replace(microsecond=now.microsecond // 1000 * 1000)
+
+
 class RobotStatus(str, Enum):
     IDLE = "IDLE"
     TO_PICKUP = "TO_PICKUP"
@@ -75,12 +83,13 @@ class Robot:
     status: RobotStatus = RobotStatus.IDLE
     mission_id: str | None = None
     seconds_remaining: int = 0
+    timestamp: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
     def move_to(self, cell: Position) -> None:
         if self.position.distance_to(cell) != 1:
             raise ValueError("A robot can only move to an orthogonally adjacent cell")
         self.position = cell
-        self.battery = max(0.0, self.battery - 0.5)
+        self.battery = max(0.0, self.battery - MOVE_BATTERY_COST)
 
 
 @dataclass
@@ -91,4 +100,9 @@ class Mission:
     id: str = field(default_factory=lambda: str(uuid4()))
     status: MissionStatus = MissionStatus.PENDING
     robot_id: str | None = None
-    created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    created_at: datetime = field(default_factory=mission_time)
+    updated_at: datetime = field(default_factory=mission_time)
+
+    def transition_to(self, status: MissionStatus) -> None:
+        self.status = status
+        self.updated_at = mission_time()

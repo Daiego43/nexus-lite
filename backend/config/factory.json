@@ -1,0 +1,22 @@
+{
+  "map": {
+    "width": 20,
+    "height": 12,
+    "stations": [
+      { "id": "P1", "type": "pickup", "position": { "x": 17, "y": 0 } },
+      { "id": "P2", "type": "pickup", "position": { "x": 12, "y": 6 } },
+      { "id": "P3", "type": "pickup", "position": { "x": 7, "y": 0 } },
+      { "id": "P4", "type": "pickup", "position": { "x": 6, "y": 0 } },
+      { "id": "D1", "type": "dropoff", "position": { "x": 2, "y": 7 } },
+      { "id": "D2", "type": "dropoff", "position": { "x": 19, "y": 7 } },
+      { "id": "C1", "type": "charger", "position": { "x": 13, "y": 8 } }
+    ]
+  },
+  "robots": {
+    "R1": { "x": 14, "y": 10 },
+    "R2": { "x": 19, "y": 5 },
+    "R3": { "x": 11, "y": 0 },
+    "R4": { "x": 16, "y": 8 },
+    "R5": { "x": 0, "y": 5 }
+  }
+}

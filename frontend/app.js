@@ -157,24 +157,17 @@ function connection(active) {
   byId("create").disabled = !active;
 }
 
-async function refresh() {
-  try {
-    const status = await request("/api/state");
-    const signature = JSON.stringify(status.map);
-    if (signature !== mapSignature) {
-      prepareMap(status.map);
-      mapSignature = signature;
-    }
-    renderRobots(status.robots);
-    renderRobotDetails(status.robots, status.missions);
-    renderMissions(status.missions);
-    byId("clock").textContent = `${status.second} s`;
-    connection(true);
-  } catch {
-    connection(false);
-  } finally {
-    setTimeout(refresh, 500);
+function renderState(status) {
+  const signature = JSON.stringify(status.map);
+  if (signature !== mapSignature) {
+    prepareMap(status.map);
+    mapSignature = signature;
   }
+  renderRobots(status.robots);
+  renderRobotDetails(status.robots, status.missions);
+  renderMissions(status.missions);
+  byId("clock").textContent = `${status.second} s`;
+  connection(true);
 }
 
 async function send(button, url, options) {
@@ -206,4 +199,7 @@ byId("missions").addEventListener("click", (event) => {
   if (button) send(button, `/api/missions/${encodeURIComponent(button.dataset.mission)}`, { method: "DELETE" });
 });
 
-refresh();
+const events = new EventSource("/api/events");
+events.addEventListener("state", (event) => renderState(JSON.parse(event.data)));
+events.addEventListener("unavailable", () => connection(false));
+events.addEventListener("error", () => connection(false));
