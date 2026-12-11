@@ -3,12 +3,105 @@ from collections import Counter
 from datetime import timedelta
 
 from backend.src.factory import Factory
-from backend.src.models import MissionStatus, Position, RobotStatus
+from backend.src.models import Map, MissionStatus, Position, Robot, RobotStatus, Station, StationType
 
 
 class FactoryTest(unittest.TestCase):
     def setUp(self) -> None:
         self.factory = Factory()
+
+    @staticmethod
+    def corner_layout() -> Map:
+        return Map(20, 12, (
+            Station("P1", StationType.PICKUP, Position(0, 0)),
+            Station("C1", StationType.CHARGER, Position(0, 1)),
+            Station("D1", StationType.DROPOFF, Position(19, 11)),
+        ))
+    def test_battery_fault_during_delivery_distinguishes_done_and_failed(self) -> None:
+        for robot_status, start, status, remaining in (
+            (RobotStatus.UNLOADING, Position(19, 11), MissionStatus.DONE, 0.0),
+            (RobotStatus.TO_DROP, Position(19, 10), MissionStatus.FAILED, 0.5),
+        ):
+            with self.subTest(robot_status=robot_status):
+                layout = self.corner_layout()
+                factory = Factory(layout)
+                robot = Robot("R1", start, battery=0.5, status=robot_status)
+                factory.robots = {robot.id: robot}
+                mission = factory.create_mission("P1", "D1", 1)
+                mission.transition_to(MissionStatus.IN_PROGRESS)
+                mission.robot_id = robot.id
+                robot.mission_id = mission.id
+
+                factory.tick()
+
+                self.assertEqual(mission.status, status)
+                self.assertEqual(robot.status, RobotStatus.ERROR)
+                self.assertEqual(robot.battery, remaining)
+                self.assertIsNone(robot.mission_id)
+                self.assertEqual(robot.position.distance_to(layout.station("D1").position), 1)
+
+    def test_charger_dispatch_requires_enough_battery_to_arrive(self) -> None:
+        for battery, status in ((1.0, RobotStatus.CHARGING), (0.5, RobotStatus.IDLE)):
+            with self.subTest(battery=battery):
+                factory = Factory()
+                robot = Robot("R1", Position(13, 6), battery=battery)
+                factory.robots = {robot.id: robot}
+                for _ in range(3):
+                    factory.tick()
+
+                self.assertEqual(robot.status, status)
+                self.assertEqual(robot.battery, 0.0 if status == RobotStatus.CHARGING else battery)
+
+    def test_unexpected_battery_loss_en_route_to_charger_keeps_error_state(self) -> None:
+        robot = Robot("R1", Position(13, 6), battery=0.0, status=RobotStatus.TO_CHARGER)
+        self.factory.robots = {robot.id: robot}
+        self.factory.tick()
+        self.assertEqual(robot.status, RobotStatus.ERROR)
+
+    def test_robot_waits_instead_of_taking_an_unaffordable_charging_detour(self) -> None:
+        start = Position(13, 6)
+        robot = Robot("R1", start, battery=1.0, status=RobotStatus.TO_CHARGER)
+        blocker = Robot("R2", Position(13, 7), status=RobotStatus.ERROR)
+        self.factory.robots = {entry.id: entry for entry in (robot, blocker)}
+
+        self.factory.tick()
+        self.assertEqual(robot.position, start)
+        self.assertEqual(robot.battery, 1.0)
+
+        blocker.position = Position(14, 7)
+        self.factory.tick()
+        self.factory.tick()
+        self.assertEqual(robot.status, RobotStatus.CHARGING)
+        self.assertEqual(robot.battery, 0.0)
+
+    def test_assigns_the_closest_robot_with_enough_battery_for_the_round_trip(self) -> None:
+        factory = Factory(self.corner_layout())
+        near = Robot("R1", Position(17, 11), battery=40.0)
+        far = Robot("R2", Position(18, 11), battery=44.0)
+        factory.robots = {robot.id: robot for robot in (near, far)}
+        mission = factory.create_mission("P1", "D1", 1)
+
+        factory.tick()
+
+        self.assertEqual(mission.robot_id, far.id)
+        self.assertEqual(near.status, RobotStatus.IDLE)
+
+    def test_pending_mission_sends_robot_to_charge_above_the_assignment_threshold(self) -> None:
+        factory = Factory(self.corner_layout())
+        robot = Robot("R1", Position(18, 11), battery=40.0)
+        factory.robots = {robot.id: robot}
+        mission = factory.create_mission("P1", "D1", 1)
+
+        factory.tick()
+
+        self.assertEqual(mission.status, MissionStatus.PENDING)
+        self.assertEqual(robot.status, RobotStatus.TO_CHARGER)
+        for _ in range(150):
+            factory.tick()
+            self.assertNotEqual(robot.status, RobotStatus.ERROR)
+            if mission.status == MissionStatus.DONE:
+                break
+        self.assertEqual(mission.status, MissionStatus.DONE)
 
     def test_assigns_the_oldest_highest_priority_mission_to_the_closest_eligible_robot(self) -> None:
         robots = self.factory.robots

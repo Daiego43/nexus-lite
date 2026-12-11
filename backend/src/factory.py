@@ -1,34 +1,38 @@
 from collections import deque
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
 
-from .models import Map, Mission, MissionStatus, Position, Robot, RobotStatus, Station, StationType
+from pydantic import TypeAdapter
+
+from .models import MOVE_BATTERY_COST, Map, Mission, MissionStatus, Position, Robot, RobotStatus, StationType
+
+
+@dataclass(frozen=True)
+class FactoryConfig:
+    map: Map
+    robots: dict[str, Position]
+
+
+CONFIG_PATH = Path(__file__).resolve().parents[1] / "config" / "factory.json"
+FACTORY_CONFIG = TypeAdapter(FactoryConfig)
 
 
 class Factory:
-    map = Map(
-        width=20,
-        height=12,
-        stations=(
-            Station("P1", StationType.PICKUP, Position(17, 0)),
-            Station("P2", StationType.PICKUP, Position(12, 6)),
-            Station("P3", StationType.PICKUP, Position(7, 0)),
-            Station("P4", StationType.PICKUP, Position(6, 0)),
-            Station("D1", StationType.DROPOFF, Position(2, 7)),
-            Station("D2", StationType.DROPOFF, Position(19, 7)),
-            Station("C1", StationType.CHARGER, Position(13, 8)),
-        ),
-    )
     charger_capacity = 2
     minimum_mission_battery = 30.0
     handling_seconds = 3
 
-    def __init__(self) -> None:
-        positions = ((14, 10), (19, 5), (11, 0), (16, 8), (0, 5))
+    def __init__(self, layout: Map | None = None) -> None:
+        config = FACTORY_CONFIG.validate_json(CONFIG_PATH.read_bytes())
+        self.map = layout if layout is not None else config.map
         self.robots = {
-            f"R{i}": Robot(f"R{i}", Position(x, y))
-            for i, (x, y) in enumerate(positions, start=1)
+            robot_id: Robot(robot_id, position) for robot_id, position in config.robots.items()
         }
         self.missions: dict[str, Mission] = {}
         self.second = 0
+        self.dropoff_exits: dict[str, Position] = {}
+
         self._charger = self.map.station("C1").position
         self._pickups = {
             station.position for station in self.map.stations if station.type == StationType.PICKUP
@@ -36,7 +40,6 @@ class Factory:
         self._dropoffs = {
             station.position for station in self.map.stations if station.type == StationType.DROPOFF
         }
-        self._dropoff_exits: dict[str, Position] = {}
 
     def create_mission(self, origin: str, destination: str, priority: int) -> Mission:
         if self.map.station(origin).type != StationType.PICKUP:
@@ -47,6 +50,7 @@ class Factory:
             raise ValueError("Priority must be an integer between 1 and 3")
 
         mission = Mission(origin, destination, priority)
+        mission.updated_at = mission.created_at
         self.missions[mission.id] = mission
         return mission
 
@@ -55,8 +59,10 @@ class Factory:
         if mission.status not in (MissionStatus.PENDING, MissionStatus.ASSIGNED):
             raise ValueError("Missions can only be cancelled before pickup starts")
         if mission.robot_id is not None:
-            self._release_robot(self.robots[mission.robot_id])
-        mission.status = MissionStatus.CANCELLED
+            robot = self.robots[mission.robot_id]
+            self._release_robot(robot)
+            robot.timestamp = datetime.now(timezone.utc)
+        mission.transition_to(MissionStatus.CANCELLED)
         return mission
 
     def tick(self) -> None:
@@ -64,35 +70,55 @@ class Factory:
         self.second += 1
         for robot in self.robots.values():
             self._update_robot(robot)
-        self._assign_missions()
-        self._send_to_charge()
+        self._send_to_charge(self._assign_missions())
+        timestamp = datetime.now(timezone.utc)
+        for robot in self.robots.values():
+            robot.timestamp = timestamp
 
-    def _assign_missions(self) -> None:
+    def _assign_missions(self) -> set[str]:
         pending = sorted(
             (mission for mission in self.missions.values() if mission.status == MissionStatus.PENDING),
             key=lambda mission: (-mission.priority, mission.created_at),
         )
-        available = [
-            robot for robot in self.robots.values()
-            if robot.status == RobotStatus.IDLE and robot.battery >= self.minimum_mission_battery
-        ]
+        available = [robot for robot in self.robots.values() if robot.status == RobotStatus.IDLE]
+        needs_charge: set[str] = set()
         for mission in pending:
             if not available:
                 break
             origin = self.map.station(mission.origin).position
-            robot = min(
+            destination = self.map.station(mission.destination).position
+            delivery = self._route(origin, destination, self._station_blocks(destination))
+            if delivery is None:
+                continue
+            after_pickup = self._delivery_steps(origin, delivery)
+            if after_pickup is None:
+                continue
+            rejected: set[str] = set()
+            for robot in sorted(
                 available,
                 key=lambda candidate: (candidate.position.distance_to(origin), candidate.id),
-            )
-            available.remove(robot)
-            robot.mission_id = mission.id
-            robot.status = RobotStatus.TO_PICKUP
-            mission.robot_id = robot.id
-            mission.status = MissionStatus.ASSIGNED
-            if robot.position == origin:
-                self._start_pickup(robot, mission)
+            ):
+                pickup = self._route(robot.position, origin, self._blocked_cells(robot, origin))
+                if pickup is None:
+                    continue
+                required = max(self.minimum_mission_battery, (len(pickup) + after_pickup) * MOVE_BATTERY_COST)
+                if robot.battery < required:
+                    if robot.battery < 100.0:
+                        rejected.add(robot.id)
+                    continue
+                available.remove(robot)
+                robot.mission_id = mission.id
+                robot.status = RobotStatus.TO_PICKUP
+                mission.robot_id = robot.id
+                mission.transition_to(MissionStatus.ASSIGNED)
+                if robot.position == origin:
+                    self._start_pickup(robot, mission)
+                break
+            else:
+                needs_charge.update(rejected)
+        return needs_charge
 
-    def _send_to_charge(self) -> None:
+    def _send_to_charge(self, needs_charge: set[str]) -> None:
         reserved = sum(
             robot.status in (RobotStatus.TO_CHARGER, RobotStatus.CHARGING)
             for robot in self.robots.values()
@@ -100,12 +126,19 @@ class Factory:
         candidates = sorted(
             (
                 robot for robot in self.robots.values()
-                if robot.status == RobotStatus.IDLE and robot.battery < self.minimum_mission_battery
+                if robot.status == RobotStatus.IDLE
+                and (robot.battery < self.minimum_mission_battery or robot.id in needs_charge)
             ),
             key=lambda robot: (robot.battery, robot.id),
         )
-        for robot in candidates[: max(0, self.charger_capacity - reserved)]:
+        for robot in candidates:
+            if reserved >= self.charger_capacity:
+                break
+            route = self._route(robot.position, self._charger, self._blocked_cells(robot, self._charger))
+            if route is None or len(route) * MOVE_BATTERY_COST > robot.battery:
+                continue
             robot.status = RobotStatus.CHARGING if robot.position == self._charger else RobotStatus.TO_CHARGER
+            reserved += 1
 
     def _update_robot(self, robot: Robot) -> None:
         match robot.status:
@@ -119,7 +152,11 @@ class Factory:
                 else:
                     robot.battery = min(100.0, robot.battery + 2.0)
             case RobotStatus.TO_CHARGER:
-                if self._move_toward(robot, self._charger):
+                route = self._route(robot.position, self._charger, self._blocked_cells(robot, self._charger))
+                if route is not None and len(route) * MOVE_BATTERY_COST <= robot.battery:
+                    if route:
+                        robot.move_to(route[0])
+                if robot.position == self._charger:
                     robot.status = RobotStatus.CHARGING
                 elif robot.battery == 0.0:
                     robot.status = RobotStatus.ERROR
@@ -138,15 +175,29 @@ class Factory:
                 # Save enough battery for the step needed to clear the dock.
                 self._fail_mission(robot, mission)
                 return
-            arrived = self._move_toward(robot, goal)
             if robot.battery == 0.0:
                 self._fail_mission(robot, mission)
-            elif arrived and not picking_up:
+                return
+            route = self._route(previous, goal, self._blocked_cells(robot, goal))
+            if route is None:
+                return
+            if picking_up:
+                destination = self.map.station(mission.destination).position
+                delivery = self._route(goal, destination, self._station_blocks(destination))
+                remaining = self._delivery_steps(goal, delivery) if delivery else None
+                remaining = len(route) + remaining if remaining is not None else None
+            else:
+                remaining = self._delivery_steps(previous, route)
+            if remaining is None or remaining * MOVE_BATTERY_COST > robot.battery:
+                return
+            if route:
+                robot.move_to(route[0])
+            if robot.position == goal and not picking_up:
                 # The approach cell stays clear so the robot can leave after unloading.
-                self._dropoff_exits[robot.id] = previous
+                self.dropoff_exits[robot.id] = previous
                 robot.status = RobotStatus.UNLOADING
                 robot.seconds_remaining = self.handling_seconds
-            elif arrived:
+            elif robot.position == goal:
                 self._start_pickup(robot, mission)
             return
 
@@ -156,10 +207,10 @@ class Factory:
                 robot.status = RobotStatus.TO_DROP
             return
         if self._leave_station(robot):
-            mission.status = MissionStatus.DONE
+            mission.transition_to(MissionStatus.DONE)
 
     def _fail_mission(self, robot: Robot, mission: Mission) -> None:
-        mission.status = MissionStatus.FAILED
+        mission.transition_to(MissionStatus.FAILED)
         self._release_robot(robot)
         robot.status = RobotStatus.ERROR
 
@@ -178,7 +229,12 @@ class Factory:
                 continue
             blocked = self._blocked_cells(robot) | access | self._pickups
             for cell in self.map.neighbors(robot.position):
-                if cell not in blocked:
+                if cell in blocked:
+                    continue
+                charge_route = self._route(cell, self._charger, self._station_blocks(self._charger))
+                if charge_route is not None and (
+                    (1 + len(charge_route)) * MOVE_BATTERY_COST <= robot.battery
+                ):
                     robot.move_to(cell)
                     return
 
@@ -187,47 +243,55 @@ class Factory:
         # can follow one another into vacated cells, but cannot swap occupied cells.
         blocked = {other.position for other in self.robots.values() if other.id != robot.id}
         if (
-            goal == self._charger and robot.status == RobotStatus.TO_CHARGER
+            goal == self._charger
             and sum(other.position == self._charger for other in self.robots.values()) < self.charger_capacity
         ):
             blocked.discard(self._charger)
-        blocked.update(cell for owner, cell in self._dropoff_exits.items() if owner != robot.id)
-        blocked.update(station for station in self._dropoffs | {self._charger} if station != goal)
+        blocked.update(cell for owner, cell in self.dropoff_exits.items() if owner != robot.id)
+        blocked.update(self._station_blocks(goal))
         return blocked
 
-    def _move_toward(self, robot: Robot, goal: Position) -> bool:
-        if robot.position == goal:
-            return True
-        if robot.battery == 0.0:
-            return False
+    def _station_blocks(self, goal: Position | None) -> set[Position]:
+        return (self._dropoffs | {self._charger}) - {goal}
 
-        blocked = self._blocked_cells(robot, goal)
+    def _delivery_steps(self, start: Position, route: list[Position]) -> int | None:
+        if not route:
+            return None
+        exit_cell = route[-2] if len(route) > 1 else start
+        charge_route = self._route(exit_cell, self._charger, self._station_blocks(self._charger))
+        if charge_route is None:
+            return None
+        return len(route) + 1 + len(charge_route)
+
+    def _route(self, start: Position, goal: Position, blocked: set[Position]) -> list[Position] | None:
+        if start == goal:
+            return []
         if goal in blocked:
-            return False
-        next_cell = self._find_step(robot.position, goal, blocked | (self._pickups - {goal}))
-        if next_cell is None:
-            next_cell = self._find_step(robot.position, goal, blocked)
-        if next_cell is not None:
-            robot.move_to(next_cell)
-        return robot.position == goal
+            return None
+        return self._find_route(start, goal, blocked | (self._pickups - {goal})) or self._find_route(
+            start, goal, blocked,
+        )
 
-    def _find_step(self, start: Position, goal: Position, blocked: set[Position]) -> Position | None:
-        first_neighbors = [cell for cell in self.map.neighbors(start) if cell not in blocked]
-        queue = deque((cell, cell) for cell in first_neighbors)
-        visited = {start, *first_neighbors}
+    def _find_route(self, start: Position, goal: Position, blocked: set[Position]) -> list[Position] | None:
+        queue = deque([start])
+        previous = {start: start}
         while queue:
-            cell, first_step = queue.popleft()
+            cell = queue.popleft()
             if cell == goal:
-                return first_step
+                route = []
+                while cell != start:
+                    route.append(cell)
+                    cell = previous[cell]
+                return route[::-1]
             for neighbor in self.map.neighbors(cell):
-                if neighbor not in blocked and neighbor not in visited:
-                    visited.add(neighbor)
-                    queue.append((neighbor, first_step))
+                if neighbor not in blocked and neighbor not in previous:
+                    previous[neighbor] = cell
+                    queue.append(neighbor)
         return None
 
     def _leave_station(self, robot: Robot) -> bool:
         blocked = self._blocked_cells(robot)
-        reserved = self._dropoff_exits.get(robot.id)
+        reserved = self.dropoff_exits.get(robot.id)
         neighbors = [cell for cell in self.map.neighbors(robot.position) if cell not in blocked]
         if not neighbors:
             return False
@@ -236,7 +300,7 @@ class Factory:
         else:
             cell = min(neighbors, key=lambda cell: cell in self._pickups)
         robot.move_to(cell)
-        self._dropoff_exits.pop(robot.id, None)
+        self.dropoff_exits.pop(robot.id, None)
         self._release_robot(robot)
         if robot.battery == 0.0:
             robot.status = RobotStatus.ERROR
@@ -245,7 +309,7 @@ class Factory:
     def _start_pickup(self, robot: Robot, mission: Mission) -> None:
         robot.status = RobotStatus.LOADING
         robot.seconds_remaining = self.handling_seconds
-        mission.status = MissionStatus.IN_PROGRESS
+        mission.transition_to(MissionStatus.IN_PROGRESS)
 
     def _release_robot(self, robot: Robot) -> None:
         robot.status = RobotStatus.IDLE

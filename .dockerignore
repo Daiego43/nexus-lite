@@ -1,0 +1,12 @@
+**
+!Dockerfile
+!requirements.txt
+!backend/
+!backend/config/
+!backend/config/factory.json
+!backend/src/
+!backend/src/**
+!frontend/
+!frontend/**
+**/__pycache__/
+**/*.pyc
