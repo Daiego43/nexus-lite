@@ -153,17 +153,18 @@ The script targets the local Compose databases and keeps their volumes and bucke
 | B-02 and B-03. Automatic assignment and charging | Implemented and covered by simulator tests. |
 | B-04 and F-04. Live updates and reconnection | SSE publishes the latest committed state. The browser reconnects automatically and receives a fresh snapshot. |
 | B-05 and B-06. Persistence and restart recovery | Implemented with MongoDB mission checkpoints and InfluxDB robot samples. |
-| F-01 to F-03. Map, mission controls, and robot details | Available in the plain JavaScript dashboard. Svelte migration is pending. |
+| F-01 to F-03. Map, mission controls, and robot details | Available in the JavaScript dashboard. |
 | Docker Compose and tests | Compose starts the dashboard, backend, and both databases. Simulator and HTTP API tests are available. |
 
-## Next session
+## Future improvements
 
 - Review whether an `IN_PROGRESS` mission should be cancellable, where its
   cargo would go, and when it would become `CANCELLED`.
 - Review when a robot enters `ERROR`, when a mission becomes `FAILED`,
   and when reassignment is appropriate.
-- Walk through the existing dashboard before migrating it to Svelte. Start
-  with the map and robot list, then move the mission form and connection state.
+- Before a real deployment, test collision avoidance and reserve enough
+  battery for the full route and the return to a charger. The
+  `codex/fleet-routing-and-battery` branch explores both changes.
 
 ## Development notes
 
