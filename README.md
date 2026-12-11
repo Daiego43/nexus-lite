@@ -164,7 +164,7 @@ The script targets the local Compose databases and keeps their volumes and bucke
   and when reassignment is appropriate.
 - Before a real deployment, test collision avoidance and reserve enough
   battery for the full route and the return to a charger. The
-  `codex/fleet-routing-and-battery` branch explores both changes.
+  `enhancement/fleet-routing-and-battery` branch explores both changes.
 
 ## Development notes
 
