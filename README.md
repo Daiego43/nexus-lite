@@ -224,4 +224,5 @@ prototype for those behaviors.
 
 - **AI assistance.** Codex helped design and implement the Python models and
   simulator, build the local dashboard, and write and run simulation checks.
-- **Time spent.** Record actual hours before submission.
+- **Time spent.** 4 hours total as of December 11, 2026. 1 hour on
+  December 10 and 3 hours on December 11.
