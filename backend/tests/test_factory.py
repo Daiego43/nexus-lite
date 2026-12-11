@@ -118,10 +118,12 @@ class FactoryTest(unittest.TestCase):
         self.assertEqual(second.status, RobotStatus.TO_CHARGER)
         self.assertEqual(third.status, RobotStatus.IDLE)
 
-        self.factory.tick()
-        self.assertEqual(first.battery, 12.0)
-        self.assertEqual(second.position, charger)
+        for _ in range(4):
+            self.factory.tick()
+            self.assertEqual(len({robot.position for robot in self.factory.robots.values()}), len(self.factory.robots))
+        self.assertEqual(second.position, Position(13, 9))
         self.assertEqual(second.status, RobotStatus.CHARGING)
+        self.assertEqual(first.position, charger)
         self.assertEqual(third.status, RobotStatus.IDLE)
         first.battery = 99.0
         self.factory.tick()
@@ -130,7 +132,7 @@ class FactoryTest(unittest.TestCase):
         self.assertEqual(first.status, RobotStatus.IDLE)
         self.assertEqual(third.status, RobotStatus.TO_CHARGER)
 
-    def test_movement_treats_the_grid_as_obstacle_free(self) -> None:
+    def test_robot_waits_without_spending_battery_when_its_next_cell_is_occupied(self) -> None:
         robots = self.factory.robots
         robots["R1"].position = Position(5, 0)
         robots["R2"].position = self.factory.map.station("P4").position
@@ -139,10 +141,43 @@ class FactoryTest(unittest.TestCase):
 
         self.factory.tick()
         self.factory.tick()
-        self.assertEqual(robots["R1"].position, robots["R2"].position)
+        self.assertEqual(robots["R1"].position, Position(5, 0))
+        self.assertEqual(robots["R1"].battery, 100.0)
+        robots["R2"].position = Position(6, 1)
+        self.factory.tick()
         self.factory.tick()
         self.assertEqual(robots["R1"].position, self.factory.map.station("P3").position)
         self.assertEqual(mission.status, MissionStatus.IN_PROGRESS)
+
+    def test_two_missions_can_use_the_same_stations_without_sharing_a_cell(self) -> None:
+        robots = self.factory.robots
+        robots["R1"].position = Position(16, 0)
+        robots["R2"].position = Position(18, 0)
+        first = self.factory.create_mission("P1", "D2", 3)
+        second = self.factory.create_mission("P1", "D2", 2)
+
+        for _ in range(40):
+            previous = {robot.id: robot.position for robot in robots.values()}
+            self.factory.tick()
+            self.assertEqual(len({robot.position for robot in robots.values()}), len(robots))
+            for robot in robots.values():
+                self.assertLessEqual(previous[robot.id].distance_to(robot.position), 1)
+            if first.status == second.status == MissionStatus.DONE:
+                break
+
+        self.assertEqual(first.status, MissionStatus.DONE)
+        self.assertEqual(second.status, MissionStatus.DONE)
+
+    def test_restoring_a_legacy_checkpoint_separates_robots_in_the_same_cell(self) -> None:
+        first, second = self.factory.robots["R1"], self.factory.robots["R2"]
+        first.position = second.position = Position(13, 8)
+        first.status = second.status = RobotStatus.CHARGING
+        first.battery, second.battery = 40.0, 60.0
+        self.factory.restore_legacy_positions()
+
+        self.assertEqual(len({robot.position for robot in self.factory.robots.values()}), len(self.factory.robots))
+        self.assertSetEqual({first.charging_slot, second.charging_slot}, set(self.factory.map.charging_slots))
+        self.assertEqual((first.battery, second.battery), (40.0, 60.0))
 
     def test_cancelling_an_assigned_mission_releases_the_robot(self) -> None:
         mission = self.factory.create_mission("P1", "D2", 3)

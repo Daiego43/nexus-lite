@@ -60,6 +60,17 @@ function prepareMap(data) {
     );
     map.append(group);
   }
+  const charger = data.stations.find(({ type }) => type === "charger");
+  for (const { x, y } of data.charging_slots ?? []) {
+    if (x === charger.position.x && y === charger.position.y) continue;
+    const bay = svg("g", { transform: `translate(${x * cellSize} ${y * cellSize})`, class: "charger" });
+    bay.append(
+      svg("title", {}, "C1 · Second charging bay"),
+      svg("rect", { x: 2, y: 2, width: 36, height: 36, rx: 5, class: "station" }),
+      svg("text", { x: 5, y: 13, class: "station-label" }, "C1"),
+    );
+    map.append(bay);
+  }
   map.append(svg("g", { id: "map-robots" }));
 
   for (const [name, type] of [["origin", "pickup"], ["destination", "dropoff"]]) {

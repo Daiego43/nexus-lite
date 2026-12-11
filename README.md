@@ -17,14 +17,16 @@ Open [the warehouse dashboard](http://127.0.0.1:8000), choose a pickup and a
 drop-off station, and create a mission. Its full ID appears in the
 **Mission ID** column. The simulation advances once per second. Run one
 server process because it owns the simulation and publishes committed snapshots.
+
 FastAPI serves the dashboard and the API from the same `backend` service.
 Compose waits for MongoDB and InfluxDB to be healthy before starting it.
 MongoDB and InfluxDB store their files in the Docker volumes `mongo_data`
 and `influx_data`, respectively.
 Set `NEXUS_PORT` when running Compose to change the published dashboard port.
-If a database fails while the simulator is
-running, the backend pauses the simulation and returns HTTP 503 when it
-cannot serve current state or save a change.
+If a database fails during a save, the simulation pauses at the last
+confirmed state. REST requests that depend on persistence return HTTP 503
+and the dashboard shows a disconnected state.
+
 To develop outside the application container, start only the databases with
 `docker compose up -d --wait mongodb influxdb`. Use Python 3.11 or later,
 install `requirements.txt`, and run `python3 -m backend.src.visualization`.
@@ -42,10 +44,12 @@ python3 -m unittest discover -s backend/tests -v
 
 ```mermaid
 flowchart LR
-    Browser["Warehouse dashboard"] <-->|"HTTP status and mission actions"| Server["FastAPI and Uvicorn"]
+    Browser["Warehouse dashboard"] <-->|"REST mission actions and queries"| Server["FastAPI and Uvicorn"]
+    Server -->|"SSE state snapshots"| Browser
     Server -->|"Tick every second"| Factory["Factory simulator"]
-    Factory --> Mongo["MongoDB: mission checkpoint"]
-    Factory --> Influx["InfluxDB: robot state history"]
+    Server --> Storage["Checkpoint persistence"]
+    Storage --> Mongo["MongoDB: mission checkpoint"]
+    Storage --> Influx["InfluxDB: robot state history"]
 ```
 
 - `backend/src/models.py` defines the map, stations, robots, missions, and their states.
@@ -90,6 +94,19 @@ To cancel a mission before pickup starts, use the `id` returned on creation
 or copy it from the dashboard into the DELETE endpoint in the interactive
 documentation.
 
+### Live updates
+
+The dashboard opens a single SSE connection to `GET /api/events`.
+The server sends the current map, robots, and missions on connection
+and publishes another snapshot after each confirmed tick or mission change.
+If the connection drops, the browser reconnects and receives a fresh
+snapshot. The REST endpoints still handle mission creation, cancellation,
+and filtered queries.
+
+```sh
+curl -N http://127.0.0.1:8000/api/events
+```
+
 ## Persistence and restart
 
 The MongoDB collection `missions` holds one checkpoint document containing
@@ -100,7 +117,8 @@ mission's UTC creation and update timestamps. Cancellation keeps a
 
 The InfluxDB bucket `robot-telemetry` holds the `robot_state` measurement.
 Each point is tagged by robot ID. Position, battery, state, mission ID,
-remaining handling time and simulation tick are fields.
+remaining handling time, reserved charging position and simulation tick
+are fields.
 All five points in a batch use the same absolute UTC timestamp as `_time`.
 
 The backend writes the robot batch first, then atomically replaces the
@@ -108,10 +126,17 @@ mission checkpoint in MongoDB. If the process stops between writes, startup
 uses the batch referenced by MongoDB and skips the unreferenced batch.
 On restart, the simulator resumes the saved tick with the same robot
 assignments and handling timers. Time spent offline is treated as a pause.
+The map and starting positions from `backend/config/factory.json` are used
+when no checkpoint exists.
 
 To try it, create a mission, wait until a robot is loading or unloading,
 and stop the backend. Start it again with the same database settings. The
-mission keeps its ID and continues from its saved state.
+mission keeps its ID and continues from its saved state. To restart only
+the application while keeping both databases running:
+
+```sh
+docker compose restart backend
+```
 
 To clear the local mission checkpoint and robot telemetry, stop the
 application and leave the database containers running:
@@ -130,31 +155,60 @@ The script targets the local Compose databases and keeps their volumes and bucke
   with the oldest mission winning ties. The closest idle robot with at
   least 30% battery is selected by Manhattan distance, with robot ID
   breaking equal-distance ties.
-- **Movement.** Robots take one cell per tick along the X axis, then the Y
-  axis. The grid is treated as obstacle-free, so robots can share a cell
-  in this simulation. Route planning and collision avoidance are explored
-  in the separate routing branch.
+- **Movement.** Robots take one cell per tick, moving along X before Y
+  during missions. A robot waits when its next cell is occupied. An idle
+  robot can step aside for traffic, and a head-on encounter can be resolved
+  with one lateral step. These local rules keep robot positions distinct
+  without a route search.
 - **Handling.** Loading and unloading each take three ticks. A mission
   becomes `DONE` when unloading finishes.
 - **Charging.** Robots spend 0.5 percentage points per cell and recharge
   at 2 percentage points per second up to 100%. An idle robot below 20%
-  reserves a slot before going to C1. When both slots are reserved, the
-  remaining robots wait. The lowest batteries are served first.
+  reserves a slot before going to C1. Its two slots occupy distinct
+  adjacent cells defined in the map configuration. A robot can approach
+  its bay from the side when the other bay is occupied. When both slots
+  are reserved, the remaining robots wait. The lowest batteries are
+  served first.
 - **Cancellation and faults.** Missions can be cancelled in `PENDING` or
   `ASSIGNED`. A robot that depletes its battery before arriving at C1
   enters `ERROR`. If it runs out during mission travel, the mission
   becomes `FAILED`. A robot reaching C1 at exactly 0% enters `CHARGING`.
 
-## Requirements and status
+## Functional requirements
 
-| Requirement | Current status |
-| --- | --- |
-| B-01 and B-07. REST API and input validation | Implemented with FastAPI. Create, list, filter and cancel missions, and query robot status. |
-| B-02 and B-03. Automatic assignment and charging | Implemented and covered by simulator tests. |
-| B-04 and F-04. Live updates and reconnection | SSE publishes the latest committed state. The browser reconnects automatically and receives a fresh snapshot. |
-| B-05 and B-06. Persistence and restart recovery | Implemented with MongoDB mission checkpoints and InfluxDB robot samples. |
-| F-01 to F-03. Map, mission controls, and robot details | Available in the JavaScript dashboard. |
-| Docker Compose and tests | Compose starts the dashboard, backend, and both databases. Simulator and HTTP API tests are available. |
+### Backend
+
+| Requirement | Status | Current behavior |
+| --- | --- | --- |
+| B-01. REST API | Met | Create, list, filter and cancel missions. Query the fleet or an individual robot. |
+| B-02. Automatic assignment | Met | Select the highest-priority mission, then the oldest on a tie. Assign it to the closest idle robot with at least 30% battery. |
+| B-03. Charging | Met | Idle robots below 20% go to C1 when one of its two slots is available. Other candidates wait. |
+| B-04. Live updates | Met | SSE sends robot and mission state to the dashboard. |
+| B-05. Persistence | Met | MongoDB stores missions. InfluxDB stores robot position and battery history. |
+| B-06. Restart recovery | Met | The backend restores saved missions and robot state, including in-progress handling timers. |
+| B-07. Robustness | Met | The API validates inputs and returns appropriate HTTP status codes for errors. |
+
+### Frontend
+
+For this delivery, a frontend requirement is marked as met once its
+behavior is available in Svelte. The current JavaScript dashboard is a
+prototype for those behaviors.
+
+| Requirement | Status | Available in the prototype |
+| --- | --- | --- |
+| F-01. 2D map | Pending Svelte implementation | SVG map with stations and robots colored by state. |
+| F-02. Live mission list and controls | Pending Svelte implementation | Live mission list, creation form, and cancellation controls. |
+| F-03. Robot details | Pending Svelte implementation | Status, battery level, and current mission. |
+| F-04. Connection status | Pending Svelte implementation | Connection indicator and automatic SSE reconnection. |
+
+## Verification
+
+- The delivery branch passes 15 simulator and API tests, including
+  collision-free motion and simultaneous charging in separate cells.
+- A Docker smoke test verified live SSE ticks, then restarted the backend
+  and confirmed that a fresh connection received the saved missions.
+- A restart test interrupted the simulator during unloading and verified
+  that it restored the remaining handling time and completed the mission.
 
 ## Future improvements
 
@@ -162,8 +216,8 @@ The script targets the local Compose databases and keeps their volumes and bucke
   cargo would go, and when it would become `CANCELLED`.
 - Review when a robot enters `ERROR`, when a mission becomes `FAILED`,
   and when reassignment is appropriate.
-- Before a real deployment, test collision avoidance and reserve enough
-  battery for the full route and the return to a charger. The
+- Before a real deployment, test routing around congestion and reserve
+  enough battery for the full route and the return to a charger. The
   `enhancement/fleet-routing-and-battery` branch explores both changes.
 
 ## Development notes

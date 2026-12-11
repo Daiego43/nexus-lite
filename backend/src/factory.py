@@ -1,10 +1,10 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
 from pydantic import TypeAdapter
 
-from .models import Map, Mission, MissionStatus, Position, Robot, RobotStatus, StationType
+from .models import MOVE_BATTERY_COST, Map, Mission, MissionStatus, Position, Robot, RobotStatus, StationType
 
 
 @dataclass(frozen=True)
@@ -31,7 +31,63 @@ class Factory:
         }
         self.missions: dict[str, Mission] = {}
         self.second = 0
-        self._charger = self.map.station("C1").position
+        self._stations = {station.position for station in self.map.stations}
+        charger = self.map.station("C1").position
+        if not self.map.charging_slots:
+            # Older checkpoints stored one coordinate for the entire charger.
+            neighbors = set(self.map.neighbors(charger)) - self._stations
+            second = next(
+                (cell for cell in config.map.charging_slots if cell in neighbors),
+                min(neighbors, key=lambda cell: (cell.x, cell.y)),
+            )
+            self.map = replace(self.map, charging_slots=(charger, second))
+        bays = set(self.map.charging_slots)
+        if len(self.map.charging_slots) != self.charger_capacity or len(bays) != self.charger_capacity or (
+            charger not in bays or not bays <= {charger, *self.map.neighbors(charger)}
+            or (bays - {charger}) & self._stations
+        ):
+            raise ValueError("C1 requires two distinct charging cells")
+        if len({robot.position for robot in self.robots.values()}) != len(self.robots):
+            raise ValueError("Initial robot cells must be distinct")
+
+    def restore_legacy_positions(self) -> None:
+        # Older saves can have several robots in one cell. Keep a handling
+        # robot in place and let any displaced robot approach its station again.
+        occupied = {robot.position for robot in self.robots.values()}
+        placed = set()
+        processing = (RobotStatus.LOADING, RobotStatus.UNLOADING)
+        for robot in sorted(self.robots.values(), key=lambda entry: (entry.status not in processing, entry.id)):
+            if robot.position in placed:
+                free = (
+                    Position(x, y)
+                    for y in range(self.map.height)
+                    for x in range(self.map.width)
+                    if Position(x, y) not in occupied
+                )
+                robot.position = min(free, key=robot.position.distance_to)
+                occupied.add(robot.position)
+                if robot.status in processing:
+                    robot.seconds_remaining = 0
+                    if robot.status == RobotStatus.LOADING:
+                        robot.status = RobotStatus.TO_PICKUP
+                        mission = self.missions[robot.mission_id]
+                        mission.transition_to(MissionStatus.ASSIGNED)
+                    else:
+                        robot.status = RobotStatus.TO_DROP
+            placed.add(robot.position)
+
+        free_bays = set(self.map.charging_slots)
+        active = (RobotStatus.TO_CHARGER, RobotStatus.CHARGING)
+        for robot in sorted(
+            (entry for entry in self.robots.values() if entry.status in active),
+            key=lambda entry: (entry.charging_slot is None, entry.position not in free_bays, entry.id),
+        ):
+            if robot.charging_slot not in free_bays:
+                robot.charging_slot = min(
+                    free_bays, key=lambda cell: (robot.position.distance_to(cell), cell.x, cell.y),
+                )
+            free_bays.remove(robot.charging_slot)
+            robot.status = RobotStatus.CHARGING if robot.position == robot.charging_slot else RobotStatus.TO_CHARGER
 
     def create_mission(self, origin: str, destination: str, priority: int) -> Mission:
         if self.map.station(origin).type != StationType.PICKUP:
@@ -60,8 +116,10 @@ class Factory:
     def tick(self) -> None:
         """Advance one simulated second without waiting for the clock."""
         self.second += 1
+        yielded = self._yield_head_on()
         for robot in self.robots.values():
-            self._update_robot(robot)
+            if robot.id not in yielded:
+                self._update_robot(robot)
         self._assign_missions()
         self._send_to_charge()
         timestamp = datetime.now(timezone.utc)
@@ -94,30 +152,39 @@ class Factory:
                 self._start_pickup(robot, mission)
 
     def _send_to_charge(self) -> None:
-        reserved = sum(
-            robot.status in (RobotStatus.TO_CHARGER, RobotStatus.CHARGING)
-            for robot in self.robots.values()
-        )
+        reserved = {robot.charging_slot for robot in self.robots.values()}
+        unavailable = {robot.position for robot in self.robots.values() if robot.status == RobotStatus.ERROR}
+        free = set(self.map.charging_slots) - reserved - unavailable
         candidates = sorted(
             (robot for robot in self.robots.values()
              if robot.status == RobotStatus.IDLE and robot.battery < self.charging_threshold),
             key=lambda robot: (robot.battery, robot.id),
         )
-        for robot in candidates[:max(0, self.charger_capacity - reserved)]:
-            robot.status = RobotStatus.CHARGING if robot.position == self._charger else RobotStatus.TO_CHARGER
+        for robot in candidates:
+            if not free:
+                break
+            robot.charging_slot = min(
+                free, key=lambda cell: (robot.position.distance_to(cell), cell.x, cell.y),
+            )
+            free.remove(robot.charging_slot)
+            robot.status = RobotStatus.CHARGING if robot.position == robot.charging_slot else RobotStatus.TO_CHARGER
 
     def _update_robot(self, robot: Robot) -> None:
         match robot.status:
-            case RobotStatus.IDLE | RobotStatus.ERROR:
+            case RobotStatus.IDLE:
+                self._yield_cell(robot)
+            case RobotStatus.ERROR:
                 return
             case RobotStatus.CHARGING:
                 robot.battery = min(100.0, robot.battery + 2.0)
                 if robot.battery == 100.0:
                     self._release_robot(robot)
             case RobotStatus.TO_CHARGER:
-                if self._move_toward(robot, self._charger):
+                assert robot.charging_slot is not None
+                if self._move_toward(robot, robot.charging_slot):
                     robot.status = RobotStatus.CHARGING
                 elif robot.battery == 0.0:
+                    self._release_robot(robot)
                     robot.status = RobotStatus.ERROR
             case _:
                 self._update_mission(robot)
@@ -149,20 +216,95 @@ class Factory:
             mission.transition_to(MissionStatus.DONE)
             self._release_robot(robot)
 
-    @staticmethod
-    def _move_toward(robot: Robot, goal: Position) -> bool:
+    def _move_toward(self, robot: Robot, goal: Position) -> bool:
         if robot.position == goal:
             return True
         if robot.battery == 0.0:
             return False
 
-        x, y = robot.position.x, robot.position.y
-        if x != goal.x:
-            x += 1 if x < goal.x else -1
-        else:
-            y += 1 if y < goal.y else -1
-        robot.move_to(Position(x, y))
+        step = self._desired_step(robot)
+        assert step is not None
+        if any(other.position == step for other in self.robots.values()):
+            return False
+        robot.move_to(step)
         return robot.position == goal
+
+    @staticmethod
+    def _next_step(position: Position, goal: Position, *, vertical_first: bool = False) -> Position:
+        x, y = position.x, position.y
+        if y != goal.y and (vertical_first or x == goal.x):
+            y += 1 if y < goal.y else -1
+        elif x != goal.x:
+            x += 1 if x < goal.x else -1
+        return Position(x, y)
+
+    def _desired_step(self, robot: Robot) -> Position | None:
+        if robot.status in (RobotStatus.TO_PICKUP, RobotStatus.TO_DROP):
+            mission = self.missions[robot.mission_id]
+            station = mission.origin if robot.status == RobotStatus.TO_PICKUP else mission.destination
+            return self._next_step(robot.position, self.map.station(station).position)
+        if robot.status == RobotStatus.TO_CHARGER and robot.charging_slot is not None:
+            return self._charging_step(robot, robot.charging_slot)
+        return None
+
+    def _charging_step(self, robot: Robot, goal: Position) -> Position:
+        first, second = self.map.charging_slots
+        vertical_bays = first.x == second.x
+        step = self._next_step(robot.position, goal, vertical_first=vertical_bays)
+        occupied = {other.position for other in self.robots.values()}
+        if step in self.map.charging_slots and step != goal and step in occupied:
+            # Approach the assigned bay from the side when its neighbor is occupied.
+            reserved = {other.charging_slot for other in self.robots.values()}
+            for cell in self.map.neighbors(robot.position):
+                sideways = cell.y == robot.position.y if vertical_bays else cell.x == robot.position.x
+                if sideways and cell not in occupied and cell not in reserved:
+                    return cell
+        return step
+
+    def _yield_head_on(self) -> set[str]:
+        moved: set[str] = set()
+        occupied = {robot.position: robot for robot in self.robots.values()}
+        for robot in self.robots.values():
+            other = occupied.get(self._desired_step(robot))
+            if other is None or robot.id >= other.id or {robot.id, other.id} & moved:
+                continue
+            if self._desired_step(other) != robot.position:
+                continue
+            for yielding, approaching in ((other, robot), (robot, other)):
+                if self._step_aside(yielding, {approaching.position}, side_only=True):
+                    moved.add(yielding.id)
+                    break
+        return moved
+
+    def _yield_cell(self, robot: Robot) -> None:
+        approaches = {
+            other.position for other in self.robots.values()
+            if self._desired_step(other) == robot.position
+        }
+        if approaches:
+            self._step_aside(robot, approaches)
+
+    def _step_aside(self, robot: Robot, approaches: set[Position], side_only: bool = False) -> bool:
+        if robot.battery <= MOVE_BATTERY_COST:
+            return False
+
+        def in_lane(cell: Position) -> bool:
+            return any(cell.x == approach.x or cell.y == approach.y for approach in approaches)
+
+        occupied = {other.position for other in self.robots.values()}
+        reserved = {other.charging_slot for other in self.robots.values()}
+        free = [
+            cell for cell in self.map.neighbors(robot.position)
+            if cell not in occupied and cell not in reserved and (not side_only or not in_lane(cell))
+        ]
+        if free:
+            cell = min(free, key=lambda point: (
+                point in self._stations or point in self.map.charging_slots,
+                in_lane(point),
+            ))
+            robot.move_to(cell)
+            return True
+        return False
 
     def _start_pickup(self, robot: Robot, mission: Mission) -> None:
         robot.status = RobotStatus.LOADING
@@ -173,3 +315,4 @@ class Factory:
         robot.status = RobotStatus.IDLE
         robot.mission_id = None
         robot.seconds_remaining = 0
+        robot.charging_slot = None

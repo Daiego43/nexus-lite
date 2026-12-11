@@ -52,6 +52,7 @@ class RobotTelemetry:
         lines = []
         for robot in factory.robots.values():
             mission_id = json.dumps(robot.mission_id or "")
+            slot = robot.charging_slot or Position(-1, -1)
             lines.append(
                 f"{MEASUREMENT},robot_id={robot.id} "
                 f"x={robot.position.x}i,y={robot.position.y}i,battery={float(robot.battery)},"
@@ -59,6 +60,7 @@ class RobotTelemetry:
                 f"seconds_remaining={robot.seconds_remaining}i,"
                 # The routing variant uses -1 for a robot without a reserved exit.
                 f"exit_x=-1i,exit_y=-1i,second={factory.second}i,"
+                f"charge_x={slot.x}i,charge_y={slot.y}i,"
                 f"layout={layout} {microseconds}"
             )
         self._post(
@@ -120,6 +122,7 @@ class FactoryPersistence:
                 raise PersistenceError("The saved robots belong to different simulation ticks")
             factory.second = seconds.pop()
             for robot_id, row in rows.items():
+                charge_x = int(row.get("charge_x", "-1"))
                 factory.robots[robot_id] = Robot(
                     id=robot_id,
                     position=Position(int(row["x"]), int(row["y"])),
@@ -128,10 +131,12 @@ class FactoryPersistence:
                     mission_id=row["mission_id"] or None,
                     seconds_remaining=int(row["seconds_remaining"]),
                     timestamp=timestamp,
+                    charging_slot=Position(charge_x, int(row["charge_y"])) if charge_x >= 0 else None,
                 )
             factory.missions = {
                 mission.id: mission for mission in MISSIONS.validate_python(checkpoint["missions"])
             }
+            factory.restore_legacy_positions()
             self.last_timestamp = timestamp
             return factory
         except OSError as error:

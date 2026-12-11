@@ -59,6 +59,7 @@ class Map:
     width: int
     height: int
     stations: tuple[Station, ...]
+    charging_slots: tuple[Position, ...] = ()
 
     def station(self, station_id: str) -> Station:
         for station in self.stations:
@@ -84,6 +85,7 @@ class Robot:
     mission_id: str | None = None
     seconds_remaining: int = 0
     timestamp: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    charging_slot: Position | None = None
 
     def move_to(self, cell: Position) -> None:
         if self.position.distance_to(cell) != 1:

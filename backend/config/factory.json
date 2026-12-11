@@ -10,7 +10,8 @@
       { "id": "D1", "type": "dropoff", "position": { "x": 2, "y": 7 } },
       { "id": "D2", "type": "dropoff", "position": { "x": 19, "y": 7 } },
       { "id": "C1", "type": "charger", "position": { "x": 13, "y": 8 } }
-    ]
+    ],
+    "charging_slots": [{ "x": 13, "y": 8 }, { "x": 13, "y": 9 }]
   },
   "robots": {
     "R1": { "x": 14, "y": 10 },
